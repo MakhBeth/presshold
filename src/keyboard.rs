@@ -335,10 +335,23 @@ pub fn spawn_hotplug_watcher(tx: SyncSender<InputEvent>, grabbed: Grabbed) {
 /// applied the node's group/ACL.
 const OPEN_RETRIES: u32 = 20;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long to wait for a reader on a recreated node to release it.
+const STALE_GRAB_RETRIES: u32 = 20;
 
 fn on_new_node(path: PathBuf, tx: &SyncSender<InputEvent>, grabbed: &Grabbed) {
-    if !is_event_node(&path) || grabbed.lock().unwrap().contains(&path) {
+    if !is_event_node(&path) {
         return;
+    }
+    // A quick unplug/replug (e.g. a Bluetooth reconnect) can recreate the same
+    // node before the old reader thread has seen its read error and released
+    // the path.  The old node is gone, so give that reader a moment to exit.
+    let mut waited = 0;
+    while grabbed.lock().unwrap().contains(&path) {
+        if waited == STALE_GRAB_RETRIES {
+            return;
+        }
+        waited += 1;
+        thread::sleep(OPEN_RETRY_DELAY);
     }
     for attempt in 1..=OPEN_RETRIES {
         match Device::open(&path) {
