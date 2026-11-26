@@ -31,7 +31,7 @@ use std::time::Duration;
 enum State {
     Idle,
     /// A letter with accent variants was pressed; waiting to see if it is held.
-    Pending { key: Key, base_char: char },
+    Pending { key: Key, base_char: char, since: Instant },
     /// The key was held long enough; the popup is visible.
     PopupActive {
         trigger_key: Key,
@@ -45,6 +45,11 @@ enum State {
 // Daemon
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// How long a letter must stay down before the popup opens.  Timed here, not
+/// by waiting for the first autorepeat: the kernel stops repeating as soon as
+/// any key is released, so after a fast "S down, I down, S up" the held I
+/// never repeats.  250 ms matches the kernel's default repeat delay.
+const HOLD_DELAY: Duration = Duration::from_millis(250);
 /// Pause between closing the popup and typing, so the compositor has settled.
 const INJECT_DELAY: Duration = Duration::from_millis(80);
 /// How long a direct pick stays highlighted before the popup closes.
@@ -133,8 +138,8 @@ impl Daemon {
                 self.handle_idle(event);
                 None
             }
-            State::Pending { key, base_char } => {
-                self.handle_pending(event, key, base_char)
+            State::Pending { key, base_char, since } => {
+                self.handle_pending(event, key, base_char, since)
             }
             State::PopupActive { trigger_key, base_char, accents, selected } => {
                 self.handle_popup(event, trigger_key, base_char, accents, selected)
@@ -161,7 +166,7 @@ impl Daemon {
             if let Some(ch) = keyboard::key_to_char(key, self.shift, caps) {
                 if accents::has_variants(ch) {
                     debug!("Pending: {ch:?}");
-                    self.state = State::Pending { key, base_char: ch };
+                    self.state = State::Pending { key, base_char: ch, since: Instant::now() };
                     return; // do NOT pass through yet
                 }
             }
@@ -177,50 +182,56 @@ impl Daemon {
         event: InputEvent,
         pending_key: Key,
         base_char: char,
+        since: Instant,
     ) -> Option<InputEvent> {
+        let keep = State::Pending { key: pending_key, base_char, since };
         if event.event_type() == EventType::KEY && Key::new(event.code()) == pending_key {
-            match event.value() {
-                0 => {
-                    // Released before autorepeat → was a normal tap, passthrough both
-                    self.emit_key(pending_key, 1); // the key-down we held back
-                    self.passthrough(event);       // key-up
-                    self.state = State::Idle;
-                }
-                2 => {
-                    // First autorepeat = held long enough → show popup
-                    let variants = accents::variants_in(base_char, self.order).unwrap();
-                    let (cx, cy) = cursor_pos();
-                    info!("Showing popup for {base_char:?} at ({cx},{cy})");
-                    self.popup = Some(Popup::new(base_char, variants, cx, cy));
-                    self.state = State::PopupActive {
-                        trigger_key: pending_key,
-                        base_char,
-                        accents: variants,
-                        selected: 0,
-                    };
-                }
-                _ => {
-                    // Another event for the same key. Keep pending.
-                    self.state = State::Pending { key: pending_key, base_char };
-                }
+            if event.value() == 0 {
+                // Released before the hold delay → was a normal tap, passthrough both
+                self.emit_key(pending_key, 1); // the key-down we held back
+                self.passthrough(event);       // key-up
+                self.state = State::Idle;
+            } else {
+                // Autorepeat: the popup opens on time (see `tick`), not on repeats.
+                self.state = keep;
             }
             return None;
         }
 
         // Non-KEY events (EV_SYN, EV_MSC, EV_LED, …) arrive between every key
-        // event.  They must not break hold detection. Pass them through and
-        // stay in Pending.
-        if event.event_type() != EventType::KEY {
-            self.state = State::Pending { key: pending_key, base_char };
+        // event, and when typing fast the previous letter is released after
+        // this one went down.  Neither may break hold detection: pass them
+        // through and stay in Pending.
+        if event.event_type() != EventType::KEY || event.value() != 1 {
+            self.state = keep;
             self.passthrough(event);
             return None;
         }
 
-        // A different *key* arrived while pending.
+        // A different key went down while pending.
         // Flush the buffered key-down, then re-process the new event in Idle.
         self.emit_key(pending_key, 1);
         self.state = State::Idle;
         Some(event)
+    }
+
+    /// Whether the pending letter has been held long enough to open the popup.
+    fn hold_due(&self, now: Instant) -> bool {
+        matches!(self.state, State::Pending { since, .. } if now.duration_since(since) >= HOLD_DELAY)
+    }
+
+    fn open_popup(&mut self) {
+        let State::Pending { key, base_char, .. } = self.state else { return };
+        let variants = accents::variants_in(base_char, self.order).unwrap();
+        let (cx, cy) = cursor_pos();
+        info!("Showing popup for {base_char:?} at ({cx},{cy})");
+        self.popup = Some(Popup::new(base_char, variants, cx, cy));
+        self.state = State::PopupActive {
+            trigger_key: key,
+            base_char,
+            accents: variants,
+            selected: 0,
+        };
     }
 
     // ── PopupActive ──────────────────────────────────────────────────────────
@@ -355,10 +366,14 @@ impl Daemon {
         });
     }
 
-    /// Drive pending work: close a lingering popup, type the chosen character
-    /// when its time has come, then replay the keys held back meanwhile.
+    /// Drive timed work: open the popup once a letter has been held long
+    /// enough, close a lingering popup, type the chosen character when its
+    /// time has come, then replay the keys held back meanwhile.
     /// Called from the main loop every millisecond.
     fn tick(&mut self) {
+        if self.hold_due(Instant::now()) {
+            self.open_popup();
+        }
         let Some(pending) = self.pending.as_ref() else { return };
         let now = Instant::now();
         if pending.close_popup_at.is_some_and(|t| now >= t) {
@@ -824,5 +839,39 @@ mod tests {
         assert_eq!(tail.into_iter().rev().collect::<Vec<_>>(), vec![
             (Key::KEY_SPACE, 1), (Key::KEY_SPACE, 0), (Key::KEY_K, 1), (Key::KEY_K, 0),
         ]);
+    }
+
+    // Typing fast, the next letter goes down before the previous one is up:
+    // "sì" is S down, I down, S up.  Releasing S must not cancel the hold on I.
+    #[test]
+    fn releasing_the_previous_key_keeps_the_hold_pending() {
+        let (mut d, out) = daemon();
+        d.handle_event(key(Key::KEY_S, 1));
+        d.handle_event(key(Key::KEY_I, 1));
+        d.handle_event(key(Key::KEY_S, 0));
+        assert!(matches!(d.state, State::Pending { base_char: 'i', .. }), "{:?}", d.state);
+        assert_eq!(typed(&out), vec![(Key::KEY_S, 1), (Key::KEY_S, 0)]);
+    }
+
+    // The kernel stops autorepeat as soon as any key is released, so after a
+    // rollover no repeat ever arrives: the hold is timed by the daemon itself.
+    #[test]
+    fn hold_is_detected_by_time_not_by_autorepeat() {
+        let (mut d, _out) = daemon();
+        d.handle_event(key(Key::KEY_S, 1));
+        d.handle_event(key(Key::KEY_I, 1));
+        d.handle_event(key(Key::KEY_S, 0));
+        let State::Pending { since, .. } = d.state else { panic!("{:?}", d.state) };
+        assert!(!d.hold_due(since + HOLD_DELAY - Duration::from_millis(1)));
+        assert!(d.hold_due(since + HOLD_DELAY));
+    }
+
+    #[test]
+    fn autorepeat_of_the_pending_key_is_swallowed() {
+        let (mut d, out) = daemon();
+        d.handle_event(key(Key::KEY_I, 1));
+        d.handle_event(key(Key::KEY_I, 2));
+        assert!(matches!(d.state, State::Pending { base_char: 'i', .. }), "{:?}", d.state);
+        assert!(typed(&out).is_empty());
     }
 }
