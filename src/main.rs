@@ -198,6 +198,20 @@ impl Daemon {
             return None;
         }
 
+        // A modifier released while the letter is held back (Shift up before
+        // A up) would reach the compositor before the letter, which would then
+        // come out unshifted.  The letter was typed with the modifier down:
+        // send it now, ahead of the release.
+        if event.event_type() == EventType::KEY
+            && event.value() == 0
+            && is_modifier(Key::new(event.code()))
+        {
+            self.emit_key(pending_key, 1);
+            self.passthrough(event);
+            self.state = State::Idle;
+            return None;
+        }
+
         // Non-KEY events (EV_SYN, EV_MSC, EV_LED, …) arrive between every key
         // event, and when typing fast the previous letter is released after
         // this one went down.  Neither may break hold detection: pass them
@@ -500,6 +514,17 @@ impl Daemon {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Query the current mouse cursor position in root (screen) coordinates.
+/// Keys whose state changes what a letter types.
+fn is_modifier(key: Key) -> bool {
+    matches!(
+        key,
+        Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT
+            | Key::KEY_LEFTCTRL | Key::KEY_RIGHTCTRL
+            | Key::KEY_LEFTALT | Key::KEY_RIGHTALT
+            | Key::KEY_LEFTMETA | Key::KEY_RIGHTMETA
+    )
+}
+
 fn cursor_pos() -> (i32, i32) {
     // Hyprland: use hyprctl cursorpos (most accurate on Wayland)
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
@@ -741,6 +766,24 @@ mod tests {
     fn settle(d: &mut Daemon) {
         std::thread::sleep(Duration::from_millis(250));
         d.tick();
+    }
+
+    #[test]
+    fn shift_released_before_the_letter_still_gives_a_capital() {
+        // Shift down, A down, Shift up, A up: the held-back A must reach the
+        // compositor before the Shift release, or it comes out lowercase.
+        let (mut d, out) = daemon();
+        d.handle_event(key(Key::KEY_LEFTSHIFT, 1));
+        d.handle_event(key(Key::KEY_A, 1));
+        d.handle_event(key(Key::KEY_LEFTSHIFT, 0));
+        d.handle_event(key(Key::KEY_A, 0));
+        assert_eq!(typed(&out), vec![
+            (Key::KEY_LEFTSHIFT, 1),
+            (Key::KEY_A, 1),
+            (Key::KEY_LEFTSHIFT, 0),
+            (Key::KEY_A, 0),
+        ]);
+        assert!(matches!(d.state, State::Idle), "{:?}", d.state);
     }
 
     #[test]
